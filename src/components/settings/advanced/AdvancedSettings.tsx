@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React from "react";
 import { useTranslation } from "react-i18next";
 import { ShowOverlay } from "../ShowOverlay";
 import { ModelUnloadTimeoutSetting } from "../ModelUnloadTimeout";
@@ -23,61 +23,7 @@ import { AccelerationSelector } from "../AccelerationSelector";
 import { LazyStreamClose } from "../LazyStreamClose";
 import { FillerWordRemoval } from "../FillerWordRemoval";
 import { VadBackendSelector } from "../VadBackendSelector";
-
-const SourceSettings: React.FC = () => {
-  const { t } = useTranslation();
-  const { getSetting, updateSetting } = useSettings();
-  const source = getSetting("transcription_source") ?? "local";
-  const remoteUrl = getSetting("remote_base_url") ?? "http://127.0.0.1:8080";
-  // The backend validates the URL as a whole, so persisting per keystroke would
-  // reject every partial value on the way in. Edit a draft and commit it on
-  // blur; the effect re-syncs whenever the persisted value changes, including a
-  // rejected update rolling back.
-  const [urlDraft, setUrlDraft] = useState(remoteUrl);
-  useEffect(() => {
-    setUrlDraft(remoteUrl);
-  }, [remoteUrl]);
-  return (
-    <div className="space-y-3">
-      <label className="flex items-center justify-between gap-4">
-        <span>{t("settings.advanced.source.label")}</span>
-        <select
-          value={source}
-          onChange={(e) =>
-            updateSetting(
-              "transcription_source",
-              e.target.value as "local" | "remote",
-            )
-          }
-        >
-          <option value="local">{t("settings.advanced.source.local")}</option>
-          <option value="remote">{t("settings.advanced.source.remote")}</option>
-        </select>
-      </label>
-      {source === "remote" && (
-        <label className="flex items-center justify-between gap-4">
-          <span>{t("settings.advanced.source.remoteUrl")}</span>
-          <input
-            className="min-w-64 rounded border px-2 py-1"
-            value={urlDraft}
-            onChange={(e) => setUrlDraft(e.target.value)}
-            onBlur={() => {
-              if (urlDraft !== remoteUrl) {
-                updateSetting("remote_base_url", urlDraft);
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.currentTarget.blur();
-              }
-            }}
-            type="url"
-          />
-        </label>
-      )}
-    </div>
-  );
-};
+import { TranscriptionSourceSelector } from "../TranscriptionSourceSelector";
 
 export const AdvancedSettings: React.FC = () => {
   const { t } = useTranslation();
@@ -103,7 +49,7 @@ export const AdvancedSettings: React.FC = () => {
       </SettingsGroup>
 
       <SettingsGroup title={t("settings.advanced.groups.transcription")}>
-        <SourceSettings />
+        <TranscriptionSourceSelector descriptionMode="tooltip" grouped={true} />
         <VoiceActivityDetection descriptionMode="tooltip" grouped={true} />
         <FillerWordRemoval descriptionMode="tooltip" grouped={true} />
         <CustomWords descriptionMode="tooltip" grouped />

@@ -390,10 +390,16 @@
         "description": "從轉錄中移除常見的語助詞。關閉此選項即可保留這些詞。"
       },
       "source": {
-        "label": "轉錄來源",
-        "local": "本機",
-        "remote": "遠端 whisper.cpp",
-        "remoteUrl": "遠端基礎網址"
+        "title": "轉錄來源",
+        "description": "錄音在哪裡轉錄。本機使用這台電腦上選定的模型；遠端則將每段錄音送到你自行架設的 whisper.cpp 伺服器。",
+        "options": {
+          "local": "本機",
+          "remote": "遠端 whisper.cpp"
+        },
+        "remoteUrl": {
+          "title": "遠端基礎網址",
+          "description": "whisper.cpp 伺服器的基礎網址。Handy 會將每段錄音送到它的 /inference 端點。"
+        }
       }
     },
     "postProcessing": {

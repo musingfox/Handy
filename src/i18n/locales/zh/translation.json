@@ -390,10 +390,16 @@
         "description": "从转录中移除常见的语气词。关闭此选项即可保留这些词。"
       },
       "source": {
-        "label": "转录来源",
-        "local": "本地",
-        "remote": "远程 whisper.cpp",
-        "remoteUrl": "远程基础地址"
+        "title": "转录来源",
+        "description": "录音在哪里转录。本地使用这台电脑上选定的模型；远程则将每段录音发送到你自行搭建的 whisper.cpp 服务器。",
+        "options": {
+          "local": "本地",
+          "remote": "远程 whisper.cpp"
+        },
+        "remoteUrl": {
+          "title": "远程基础地址",
+          "description": "whisper.cpp 服务器的基础地址。Handy 会将每段录音发送到它的 /inference 端点。"
+        }
       }
     },
     "postProcessing": {

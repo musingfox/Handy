@@ -390,10 +390,16 @@
         "description": "ट्रांसक्रिप्शन से आम हिचकिचाहट वाले शब्द हटाता है। उन्हें बनाए रखने के लिए इसे बंद करें।"
       },
       "source": {
-        "label": "Transcription source",
-        "local": "Local",
-        "remote": "Remote whisper.cpp",
-        "remoteUrl": "Remote URL"
+        "title": "Transcription source",
+        "description": "Where recordings are transcribed. Local runs the selected model on this machine; Remote sends each recording to a whisper.cpp server you run.",
+        "options": {
+          "local": "Local",
+          "remote": "Remote whisper.cpp"
+        },
+        "remoteUrl": {
+          "title": "Remote URL",
+          "description": "Base URL of the whisper.cpp server. Handy posts each recording to its /inference endpoint."
+        }
       }
     },
     "postProcessing": {

@@ -126,8 +126,17 @@ const settingUpdaters: {
     commands.changeTranslateToEnglishSetting(value as boolean),
   selected_language: (value) =>
     commands.changeSelectedLanguageSetting(value as string),
-  transcription_source: (value) =>
-    commands.changeTranscriptionSourceSetting(value as TranscriptionSource),
+  transcription_source: async (value) => {
+    const result = await commands.changeTranscriptionSourceSetting(
+      value as TranscriptionSource,
+    );
+    // tauri-specta resolves with a Result rather than throwing, so an unchecked
+    // status leaves the dropdown showing a source that was never saved.
+    if (result.status === "error") {
+      toast.error(result.error);
+      throw new Error(result.error);
+    }
+  },
   remote_base_url: async (value) => {
     const result = await commands.changeRemoteBaseUrlSetting(value as string);
     if (result.status === "error") {

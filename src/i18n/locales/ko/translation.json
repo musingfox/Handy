@@ -390,10 +390,16 @@
         "description": "전사에서 흔한 머뭇거림 표현을 제거합니다. 그대로 두려면 이 옵션을 끄세요."
       },
       "source": {
-        "label": "Transcription source",
-        "local": "Local",
-        "remote": "Remote whisper.cpp",
-        "remoteUrl": "Remote URL"
+        "title": "Transcription source",
+        "description": "Where recordings are transcribed. Local runs the selected model on this machine; Remote sends each recording to a whisper.cpp server you run.",
+        "options": {
+          "local": "Local",
+          "remote": "Remote whisper.cpp"
+        },
+        "remoteUrl": {
+          "title": "Remote URL",
+          "description": "Base URL of the whisper.cpp server. Handy posts each recording to its /inference endpoint."
+        }
       }
     },
     "postProcessing": {

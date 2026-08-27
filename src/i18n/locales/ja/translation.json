@@ -390,10 +390,16 @@
         "description": "文字起こしから一般的なフィラー語を削除します。残すにはオフにしてください。"
       },
       "source": {
-        "label": "文字起こしのソース",
-        "local": "ローカル",
-        "remote": "リモート whisper.cpp",
-        "remoteUrl": "リモートのベース URL"
+        "title": "文字起こしのソース",
+        "description": "Where recordings are transcribed. Local runs the selected model on this machine; Remote sends each recording to a whisper.cpp server you run.",
+        "options": {
+          "local": "ローカル",
+          "remote": "リモート whisper.cpp"
+        },
+        "remoteUrl": {
+          "title": "リモートのベース URL",
+          "description": "Base URL of the whisper.cpp server. Handy posts each recording to its /inference endpoint."
+        }
       }
     },
     "postProcessing": {
