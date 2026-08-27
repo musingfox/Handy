@@ -81,20 +81,34 @@ pub async fn retry_history_entry_transcription(
         return Err("Recording has no audio samples".to_string());
     }
 
-    transcription_manager.initiate_model_load();
-
-    let tm = Arc::clone(&transcription_manager);
-    let transcription = tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
-        .await
-        .map_err(|e| format!("Transcription task panicked: {}", e))?
-        .map_err(|e| e.to_string())?;
+    let (transcription, output_language) = if transcription_manager.transcription_source()
+        == crate::settings::TranscriptionSource::Remote
+    {
+        let result = transcription_manager
+            .transcribe_remote(samples)
+            .await
+            .map_err(|e| e.to_string())?;
+        (result.text, Some(result.output_language))
+    } else {
+        transcription_manager.initiate_model_load();
+        let tm = Arc::clone(&transcription_manager);
+        let text = tauri::async_runtime::spawn_blocking(move || tm.transcribe(samples))
+            .await
+            .map_err(|e| format!("Transcription task panicked: {}", e))?
+            .map_err(|e| e.to_string())?;
+        (text, None)
+    };
 
     if transcription.is_empty() {
         return Err("Recording contains no speech".to_string());
     }
-
-    let processed =
-        process_transcription_output(&app, &transcription, entry.post_process_requested).await;
+    let processed = process_transcription_output(
+        &app,
+        &transcription,
+        entry.post_process_requested,
+        output_language.as_ref(),
+    )
+    .await;
     history_manager
         .update_transcription(
             id,

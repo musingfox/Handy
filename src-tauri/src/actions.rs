@@ -1,7 +1,9 @@
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::apple_intelligence;
 use crate::audio_feedback::{play_feedback_sound, play_feedback_sound_blocking, SoundType};
-use crate::audio_toolkit::{is_microphone_access_denied, is_no_input_device_error, VadPolicy};
+use crate::audio_toolkit::{
+    is_microphone_access_denied, is_no_input_device_error, OutputLanguageEvidence, VadPolicy,
+};
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::history::HistoryManager;
 use crate::managers::model::ModelManager;
@@ -423,20 +425,29 @@ pub(crate) async fn process_transcription_output(
     app: &AppHandle,
     transcription: &str,
     post_process: bool,
+    output_language: Option<&OutputLanguageEvidence>,
 ) -> ProcessedTranscription {
     let settings = get_settings(app);
     let mut final_text = transcription.to_string();
     let mut post_processed_text: Option<String> = None;
     let mut post_process_prompt: Option<String> = None;
 
-    // Resolve the language the transcription actually ran in (the persisted
-    // intent coerced against the loaded model's capabilities) so OpenCC keys off
+    // Resolve the language the transcription actually ran in so OpenCC keys off
     // the effective language rather than a possibly-stale intent.
-    let effective_language = resolve_effective_language(app, &settings);
-    if let Some(converted_text) =
-        maybe_convert_chinese_variant(&effective_language, transcription).await
-    {
-        final_text = converted_text;
+    //
+    // A caller that carries its own evidence (remote transcription) is the only
+    // authority on its output language: `Unknown` there means "not known", and
+    // falling back to the locally selected model's capabilities would attribute
+    // a language no model in this run produced. Only a caller with no evidence
+    // at all (the local path, which resolves it internally) gets the fallback.
+    let effective_language = match output_language {
+        Some(evidence) => evidence.language().map(str::to_owned),
+        None => Some(resolve_effective_language(app, &settings)),
+    };
+    if let Some(language) = effective_language.as_deref() {
+        if let Some(converted_text) = maybe_convert_chinese_variant(language, transcription).await {
+            final_text = converted_text;
+        }
     }
 
     if post_process {
@@ -469,21 +480,28 @@ impl ShortcutAction for TranscribeAction {
     fn start(&self, app: &AppHandle, binding_id: &str, _shortcut_str: &str) {
         let start_time = Instant::now();
         debug!("TranscribeAction::start called for binding: {}", binding_id);
-
-        // Load model in the background
+        let source = get_settings(app).transcription_source;
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
-
-        // Load ASR model and VAD model in parallel
-        let kickoff_started = Instant::now();
-        tm.initiate_model_load();
-        let rm_clone = Arc::clone(&rm);
-        std::thread::spawn(move || {
-            if let Err(e) = rm_clone.preload_vad() {
-                debug!("VAD pre-load failed: {}", e);
-            }
-        });
-        let kickoff_elapsed = kickoff_started.elapsed();
+        tm.begin_recording_source(source);
+        // Remote mode is a single batch request after recording; never load a
+        // local model or open the streaming router while arming the recorder.
+        if source == crate::settings::TranscriptionSource::Local {
+            let kickoff_started = Instant::now();
+            tm.initiate_model_load();
+            let rm_clone = Arc::clone(&rm);
+            std::thread::spawn(move || {
+                if let Err(e) = rm_clone.preload_vad() {
+                    debug!("VAD pre-load failed: {}", e);
+                }
+            });
+            debug!(
+                "local model/VAD load kickoff: {:?}",
+                kickoff_started.elapsed()
+            );
+        } else {
+            debug!("Remote source selected; skipping local model load and streaming");
+        }
 
         let binding_id = binding_id.to_string();
         let tray_started = Instant::now();
@@ -495,17 +513,17 @@ impl ShortcutAction for TranscribeAction {
         let settings = get_settings(app);
         let is_always_on = settings.always_on_microphone;
 
-        let selected_model_info = app
-            .state::<Arc<ModelManager>>()
-            .get_model_info(&settings.selected_model);
-
-        // Use the app-facing model capability as the single pre-recording source
-        // for live streaming decisions. Unknown support is represented as false
-        // until the model registry is updated by discovery or runtime load.
-        let model_supports_streaming = selected_model_info
-            .as_ref()
-            .map(|m| m.supports_streaming)
-            .unwrap_or(false);
+        let selected_model_info = if source == crate::settings::TranscriptionSource::Local {
+            app.state::<Arc<ModelManager>>()
+                .get_model_info(&settings.selected_model)
+        } else {
+            None
+        };
+        let model_supports_streaming = source == crate::settings::TranscriptionSource::Local
+            && selected_model_info
+                .as_ref()
+                .map(|m| m.supports_streaming)
+                .unwrap_or(false);
         let vad_policy = if !settings.vad_enabled {
             VadPolicy::Disabled
         } else if model_supports_streaming {
@@ -516,8 +534,6 @@ impl ShortcutAction for TranscribeAction {
         if model_supports_streaming {
             tm.start_stream();
         }
-        let plan_elapsed = plan_started.elapsed();
-
         // Sizing the overlay follows the same advertised capability. A model that
         // doesn't stream (or whose capability is not known yet) gets the compact
         // pill instead of an oversized transparent live window.
@@ -530,10 +546,9 @@ impl ShortcutAction for TranscribeAction {
         // Everything above runs before capture can begin, so each span here is
         // added keypress->capture latency.
         debug!(
-            "start-path pre-recording steps: model_kickoff={:?} tray={:?} settings+stream_plan={:?} overlay={:?}",
-            kickoff_elapsed,
+            "start-path pre-recording steps: tray={:?} settings+stream_plan={:?} overlay={:?}",
             tray_elapsed,
-            plan_elapsed,
+            plan_started.elapsed(),
             overlay_started.elapsed()
         );
         debug!("Microphone mode - always_on: {}", is_always_on);
@@ -668,6 +683,8 @@ impl ShortcutAction for TranscribeAction {
         play_feedback_sound(app, SoundType::Stop);
 
         let binding_id = binding_id.to_string(); // Clone binding_id for the async task
+        let source = tm.recording_source();
+
         let post_process = self.post_process;
         let cancel_generation = rm.cancel_generation();
 
@@ -716,17 +733,18 @@ impl ShortcutAction for TranscribeAction {
                     // running, finalize it and use its text (all audio was already
                     // fed to the stream); otherwise batch-transcribe the samples.
                     let transcription_time = Instant::now();
-                    let transcription_result = match tm.finalize_stream() {
-                        // A finalized stream with usable text wins. An empty result
-                        // (no active stream, produced nothing, or a finalize error
-                        // after the engine was returned) falls back to a full batch
-                        // transcription of the same audio. A finalize timeout is
-                        // surfaced instead — the worker may still hold the engine,
-                        // so a batch fallback would contend with it.
-                        Ok(Some(text)) if !text.trim().is_empty() => Ok(text),
-                        Ok(_) => tm.transcribe(samples),
-                        Err(err) => Err(err),
-                    };
+                    let transcription_result =
+                        if source == crate::settings::TranscriptionSource::Remote {
+                            tm.transcribe_remote(samples)
+                                .await
+                                .map(|result| (result.text, Some(result.output_language)))
+                        } else {
+                            match tm.finalize_stream() {
+                                Ok(Some(text)) if !text.trim().is_empty() => Ok((text, None)),
+                                Ok(_) => tm.transcribe(samples).map(|text| (text, None)),
+                                Err(err) => Err(err),
+                            }
+                        };
 
                     // Await WAV save and verify
                     let wav_saved = match wav_handle.await {
@@ -760,7 +778,8 @@ impl ShortcutAction for TranscribeAction {
                     }
 
                     match transcription_result {
-                        Ok(transcription) => {
+                        Ok((transcription, output_language)) => {
+                            let output_language = output_language.as_ref();
                             debug!(
                                 "Transcription completed in {:?}: '{}'",
                                 transcription_time.elapsed(),
@@ -775,7 +794,12 @@ impl ShortcutAction for TranscribeAction {
                                 }
                             }
                             let Some(processed) = complete_unless_cancelled(
-                                process_transcription_output(&ah, &transcription, post_process),
+                                process_transcription_output(
+                                    &ah,
+                                    &transcription,
+                                    post_process,
+                                    output_language,
+                                ),
                                 || rm.was_cancelled_since(cancel_generation),
                             )
                             .await

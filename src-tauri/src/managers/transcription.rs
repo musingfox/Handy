@@ -6,7 +6,7 @@ use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
 use crate::settings::{
     get_settings, AppSettings, ModelUnloadTimeout, OrtAcceleratorSetting,
-    TranscribeAcceleratorSetting,
+    TranscribeAcceleratorSetting, TranscriptionSource,
 };
 use anyhow::Result;
 use log::{debug, error, info, warn};
@@ -256,27 +256,20 @@ pub struct TranscriptionManager {
     is_loading: Arc<Mutex<bool>>,
     loading_condvar: Arc<Condvar>,
     reload_model_on_next_use: Arc<AtomicBool>,
-    /// Routes real-time audio frames to the active streaming worker; see
-    /// [`StreamRouter`]. Shared with the audio recorder so per-frame feeds skip
-    /// Tauri state and the manager lock.
     router: Arc<StreamRouter>,
-    /// True only while a transcribe-cpp `Stream` is actually in flight (set by
-    /// the worker once `stream()` succeeds). Used for overlay/UI decisions.
     stream_active: Arc<AtomicBool>,
-    /// Streaming uses four independent flags: router open = frames should route,
-    /// worker active = no second worker may start, engine lease = engine is out
-    /// of the mutex, stream active = UI should show a live session.
-    ///
-    /// Monotonic id source for stream workers; zero means "no worker".
     next_stream_worker_id: Arc<AtomicU64>,
-    /// Nonzero while a stream worker exists, even if it has not leased the engine
-    /// yet. This prevents a second worker from starting after finalize/cancel
-    /// closes the router but before the first worker has fully exited.
     active_stream_worker: Arc<AtomicU64>,
-    /// Nonzero while the streaming worker has taken the engine out of `engine`.
-    /// `is_model_loaded()` consults this so the model still reports "loaded"
-    /// while the worker holds it.
     active_engine_lease: Arc<AtomicU64>,
+    /// Source captured when recording starts; settings changes cannot alter the
+    /// dispatch mode or leak audio into a different pipeline.
+    recording_source: Arc<Mutex<TranscriptionSource>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteTranscription {
+    pub text: String,
+    pub output_language: OutputLanguageEvidence,
 }
 
 impl TranscriptionManager {
@@ -297,6 +290,7 @@ impl TranscriptionManager {
             next_stream_worker_id: Arc::new(AtomicU64::new(1)),
             active_stream_worker: Arc::new(AtomicU64::new(0)),
             active_engine_lease: Arc::new(AtomicU64::new(0)),
+            recording_source: Arc::new(Mutex::new(TranscriptionSource::Local)),
         };
 
         // Start the idle watcher
@@ -1163,6 +1157,61 @@ impl TranscriptionManager {
         .emit(&self.app_handle);
     }
 
+    /// Send one completed recording to a whisper.cpp server. This deliberately
+    /// does not touch the local model engine or streaming router.
+    pub async fn transcribe_remote(&self, audio: Vec<f32>) -> Result<RemoteTranscription> {
+        if audio.is_empty() {
+            return Ok(RemoteTranscription {
+                text: String::new(),
+                output_language: OutputLanguageEvidence::Unknown,
+            });
+        }
+        let settings = get_settings(&self.app_handle);
+        // whisper.cpp only knows plain ISO-639-1 codes; the zh-Hans/zh-Hant
+        // intent is a Handy-side variant marker that drives OpenCC later, so the
+        // wire value is normalized the same way the local path normalizes it
+        // before reaching an engine (see `normalize_cjk_language` call sites).
+        // `auto` is sent explicitly rather than omitted: a field-less request
+        // inherits whatever `-l` the server was started with (whisper.cpp
+        // defaults it to `en`), so omitting it hands the language choice to the
+        // remote operator instead of honouring the user's setting.
+        let language = if settings.selected_language == "auto" {
+            "auto"
+        } else {
+            normalize_cjk_language(&settings.selected_language)
+        };
+        let text = request_remote_transcription(
+            &settings.remote_base_url,
+            &audio,
+            language,
+            settings.translate_to_english,
+            REMOTE_REQUEST_TIMEOUT,
+        )
+        .await?;
+
+        let evidence = remote_output_language_evidence(&settings);
+        // No model metadata to constrain detection with: the server decides which
+        // languages it can output, so an empty list means "unconstrained", not
+        // "no detection" (see `detect_output_language`).
+        let (processed, output_language) =
+            post_process_transcription_text_with_evidence(text, &settings, false, &evidence, &[]);
+        Ok(RemoteTranscription {
+            text: processed,
+            output_language,
+        })
+    }
+
+    pub fn transcription_source(&self) -> TranscriptionSource {
+        get_settings(&self.app_handle).transcription_source
+    }
+    pub fn begin_recording_source(&self, source: TranscriptionSource) {
+        *self.recording_source.lock().unwrap() = source;
+    }
+
+    pub fn recording_source(&self) -> TranscriptionSource {
+        *self.recording_source.lock().unwrap()
+    }
+
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
         #[cfg(debug_assertions)]
         if std::env::var("HANDY_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -1224,12 +1273,6 @@ impl TranscriptionManager {
             );
         }
 
-        // Whether the loaded transcribe-cpp model advertises
-        // Feature::InitialPrompt. Informational (logged below); the whisper
-        // run extension and the fuzzy-correction skip are gated on
-        // `model_is_whisper` instead, since non-whisper archs can advertise
-        // the feature while rejecting the whisper-kind extension.
-        let mut model_takes_initial_prompt = false;
         // Whether the loaded model is actually whisper-family (arch string).
         // Non-whisper archs (e.g. Voxtral Small) can advertise
         // Feature::InitialPrompt yet reject the whisper-kind run extension
@@ -1275,7 +1318,11 @@ impl TranscriptionManager {
             if let LoadedEngine::TranscribeCpp(session) = &engine {
                 let model = session.model();
                 let caps = model.capabilities();
-                model_takes_initial_prompt = model.supports(Feature::InitialPrompt);
+                // Informational only (logged below): the whisper run extension
+                // and the fuzzy-correction skip are gated on `model_is_whisper`
+                // instead, since non-whisper archs can advertise the feature
+                // while rejecting the whisper-kind extension.
+                let model_takes_initial_prompt = model.supports(Feature::InitialPrompt);
                 model_is_whisper = model.arch() == "whisper";
                 model_supports_translate = caps.supports_translate;
                 model_languages = caps.languages;
@@ -1638,6 +1685,139 @@ fn real_time_factor(audio_secs: f64, compute_secs: f64) -> f64 {
         0.0
     }
 }
+/// A remote batch request covers one whole recording, so the ceiling is sized
+/// for a long utterance on a busy server rather than for interactive latency.
+const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The language a remote transcription ran in, as far as the client can know.
+///
+/// The server is not asked for metadata (`response_format` is left at the
+/// server's `json` default, which carries only `text`), so the only evidence
+/// available is the request Handy made. `auto` means the server chose, which
+/// the client cannot observe — hence `Unknown` rather than a guess.
+fn remote_output_language_evidence(settings: &AppSettings) -> OutputLanguageEvidence {
+    if settings.translate_to_english {
+        OutputLanguageEvidence::TranslatedToEnglish
+    } else if settings.selected_language == "auto" {
+        OutputLanguageEvidence::Unknown
+    } else {
+        // Deliberately the un-normalized intent: the zh-Hans/zh-Hant marker is
+        // what drives OpenCC downstream, even though the wire value is `zh`.
+        OutputLanguageEvidence::UserSelected(settings.selected_language.clone())
+    }
+}
+
+/// One whisper.cpp `/inference` round trip.
+///
+/// Free-standing (no `AppHandle`) so the wire contract — method, path, request
+/// count, multipart shape, response mapping, and every failure mode — is
+/// testable against a local socket server.
+///
+/// Errors are fixed strings: a server's response body may contain the user's
+/// speech, so it must never reach a log or a toast.
+async fn request_remote_transcription(
+    base_url: &str,
+    audio: &[f32],
+    language: &str,
+    translate_to_english: bool,
+    timeout: Duration,
+) -> Result<String> {
+    let url = remote_inference_url(base_url)?;
+    let wav = pcm_to_wav(audio)?;
+    let form = reqwest::multipart::Form::new().part(
+        "file",
+        reqwest::multipart::Part::bytes(wav)
+            .file_name("audio.wav")
+            .mime_str("audio/wav")?,
+    );
+    let mut form = form.text("language", language.to_string());
+    if translate_to_english {
+        form = form.text("translate", "true");
+    }
+
+    let response = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()?
+        .post(url)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|_| anyhow::anyhow!("Remote transcription request failed"))?;
+    if !response.status().is_success() {
+        return Err(anyhow::anyhow!("Remote transcription request failed"));
+    }
+
+    #[derive(Deserialize)]
+    struct WhisperResponse {
+        text: String,
+    }
+    let body: WhisperResponse = response
+        .json()
+        .await
+        .map_err(|_| anyhow::anyhow!("Remote transcription response was invalid"))?;
+    if body.text.trim().is_empty() {
+        return Err(anyhow::anyhow!("Remote transcription returned empty text"));
+    }
+    Ok(body.text)
+}
+
+/// Canonical form of a user-entered base URL, ready to persist. Validating and
+/// trimming in one place keeps the stored setting round-trippable through the
+/// settings field: `reqwest::Url::to_string` would re-add a root slash, so the
+/// trimmed base is kept rather than a re-serialized `Url`.
+pub(crate) fn normalized_remote_base_url(base: &str) -> Result<String> {
+    let trimmed = base.trim().trim_end_matches('/');
+    remote_inference_url(trimmed)?;
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn remote_inference_url(base: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(base.trim().trim_end_matches('/'))
+        .map_err(|_| anyhow::anyhow!("Remote transcription URL is invalid"))?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.username() != ""
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(anyhow::anyhow!("Remote transcription URL is invalid"));
+    }
+    let mut target = parsed;
+    let path = format!("{}/inference", target.path().trim_end_matches('/'));
+    target.set_path(&path);
+    Ok(target)
+}
+
+fn pcm_to_wav(samples: &[f32]) -> Result<Vec<u8>> {
+    // Keep this conversion self-contained: hound 3.5 can finalize a writer
+    // but intentionally does not expose its inner writer afterward.
+    let data_len = samples
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| anyhow::anyhow!("WAV recording is too large"))?;
+    let riff_len = 36usize
+        .checked_add(data_len)
+        .ok_or_else(|| anyhow::anyhow!("WAV recording is too large"))?;
+    let mut wav = Vec::with_capacity(44 + data_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(riff_len as u32).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16_000u32.to_le_bytes());
+    wav.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
+    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&(data_len as u32).to_le_bytes());
+    for &sample in samples {
+        let sample = sample.clamp(-1.0, 1.0);
+        let pcm = (sample * i16::MAX as f32).round() as i16;
+        wav.extend_from_slice(&pcm.to_le_bytes());
+    }
+    Ok(wav)
+}
 
 fn normalize_cjk_language(language: &str) -> &str {
     match language {
@@ -1766,7 +1946,32 @@ fn post_process_transcription_text(
     output_language: &OutputLanguageEvidence,
     supported_languages: &[String],
 ) -> String {
-    fail_open_text_transform(raw, |raw| {
+    post_process_transcription_text_with_evidence(
+        raw,
+        settings,
+        custom_words_already_prompted,
+        output_language,
+        supported_languages,
+    )
+    .0
+}
+
+/// Same cleanup as `post_process_transcription_text`, but also reports the
+/// language evidence it settled on. Callers that hand the text to a later stage
+/// keyed on language (OpenCC variant conversion) need the upgraded evidence:
+/// text-based detection can resolve an `Unknown` here, and discarding it would
+/// force the later stage to guess from an unrelated source.
+fn post_process_transcription_text_with_evidence(
+    raw: String,
+    settings: &AppSettings,
+    custom_words_already_prompted: bool,
+    output_language: &OutputLanguageEvidence,
+    supported_languages: &[String],
+) -> (String, OutputLanguageEvidence) {
+    // Seeded with the caller's evidence so a panicking transform (which fails
+    // open to the raw text) also falls back to the un-upgraded evidence.
+    let mut resolved = output_language.clone();
+    let text = fail_open_text_transform(raw, |raw| {
         let corrected = if !settings.custom_words.is_empty() && !custom_words_already_prompted {
             apply_custom_words(
                 &raw,
@@ -1795,6 +2000,7 @@ fn post_process_transcription_text(
             }
             other => other.clone(),
         };
+        resolved = output_language.clone();
 
         let without_fillers = remove_filler_words(
             &corrected,
@@ -1804,7 +2010,8 @@ fn post_process_transcription_text(
         );
 
         normalize_transcription_output(&without_fillers)
-    })
+    });
+    (text, resolved)
 }
 
 /// Optional text cleanup must never discard a successful model result. The
@@ -2140,12 +2347,169 @@ pub fn get_available_accelerators() -> AvailableAccelerators {
     }
 }
 
+impl Drop for TranscriptionManager {
+    fn drop(&mut self) {
+        // Skip shutdown unless this is the very last clone. TranscriptionManager
+        // is cloned by initiate_model_load() and the watcher thread — those
+        // clones dropping must not kill the watcher. The watcher thread holds
+        // its own clone, so engine's strong_count is always >= 2 while the
+        // watcher is alive. When it reaches 1, only this instance remains
+        // and we can safely shut down.
+        if Arc::strong_count(&self.engine) > 1 {
+            return;
+        }
+
+        // Signal the watcher thread to shutdown
+        self.shutdown_signal.store(true, Ordering::Relaxed);
+
+        // Wait for the thread to finish gracefully.
+        // Use match instead of unwrap to avoid panicking if the mutex is
+        // poisoned — a panic inside Drop calls abort().
+        let mut guard = match self.watcher_handle.lock() {
+            Ok(g) => g,
+            Err(e) => {
+                warn!("Recovered poisoned watcher_handle mutex during TranscriptionManager drop — a panic occurred earlier this session");
+                e.into_inner()
+            }
+        };
+        if let Some(handle) = guard.take() {
+            if let Err(e) = handle.join() {
+                warn!("Failed to join idle watcher thread: {:?}", e);
+            } else {
+                debug!("Idle watcher thread joined successfully");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn languages(codes: &[&str]) -> Vec<String> {
         codes.iter().map(|code| (*code).to_string()).collect()
+    }
+
+    /// A whisper.cpp server stand-in on a loopback port.
+    ///
+    /// Every accepted connection gets the same canned response and its raw
+    /// request bytes are kept, so a test can assert both what was sent and how
+    /// many times. Keep the value alive for the duration of a test: dropping it
+    /// aborts the accept loop.
+    struct MockInferenceServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Vec<u8>>>>,
+        accept_loop: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockInferenceServer {
+        fn drop(&mut self) {
+            self.accept_loop.abort();
+        }
+    }
+
+    impl MockInferenceServer {
+        async fn responding_with(status: &str, body: &str) -> Self {
+            Self::new(Some(format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )))
+            .await
+        }
+
+        /// Accepts the connection and then never answers — the client can only
+        /// end the exchange by timing out.
+        async fn never_responding() -> Self {
+            Self::new(None).await
+        }
+
+        async fn new(response: Option<String>) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base_url = format!("http://{}", listener.local_addr().unwrap());
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&requests);
+
+            let accept_loop = tokio::spawn(async move {
+                loop {
+                    let Ok((mut stream, _)) = listener.accept().await else {
+                        return;
+                    };
+                    let response = response.clone();
+                    let recorded = Arc::clone(&recorded);
+                    tokio::spawn(async move {
+                        let mut raw = Vec::new();
+                        let mut chunk = [0_u8; 4096];
+                        // Read until the announced body is complete. reqwest sizes
+                        // this multipart body up front, so Content-Length is
+                        // always present; without it there is no framing to wait
+                        // for and the request is taken as-is.
+                        loop {
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                            }
+                            match body_is_complete(&raw) {
+                                Some(true) => break,
+                                Some(false) => continue,
+                                None => break,
+                            }
+                        }
+                        recorded.lock().unwrap().push(raw);
+                        if let Some(response) = response {
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        } else {
+                            // Hold the connection open so the client must time out.
+                            std::future::pending::<()>().await;
+                        }
+                    });
+                }
+            });
+
+            Self {
+                base_url,
+                requests,
+                accept_loop,
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.lock().unwrap().len()
+        }
+
+        fn only_request(&self) -> Vec<u8> {
+            let requests = self.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1, "expected exactly one request");
+            requests[0].clone()
+        }
+    }
+
+    /// `Some(true)` once the full body has arrived, `Some(false)` while it is
+    /// still coming, `None` when the request is not Content-Length framed.
+    fn body_is_complete(raw: &[u8]) -> Option<bool> {
+        let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
+        let head = String::from_utf8_lossy(&raw[..head_end]).to_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))?
+            .trim()
+            .parse()
+            .ok()?;
+        Some(raw.len() - head_end >= length)
+    }
+
+    fn request_head(raw: &[u8]) -> String {
+        let head_end = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map(|i| i + 4)
+            .unwrap_or(raw.len());
+        String::from_utf8_lossy(&raw[..head_end]).to_string()
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack.windows(needle.len()).any(|w| w == needle)
     }
 
     #[test]
@@ -2458,39 +2822,413 @@ mod tests {
         assert_eq!(plan.language.as_deref(), Some("es"));
         assert_eq!(plan.target_language, None);
     }
-}
+    #[test]
+    fn remote_whisper_url_normalizes_base_path_and_trailing_slashes() {
+        assert_eq!(
+            remote_inference_url("http://127.0.0.1:8080")
+                .unwrap()
+                .as_str(),
+            "http://127.0.0.1:8080/inference"
+        );
+        assert_eq!(
+            remote_inference_url("https://stt.example.test/api///")
+                .unwrap()
+                .as_str(),
+            "https://stt.example.test/api/inference"
+        );
+    }
 
-impl Drop for TranscriptionManager {
-    fn drop(&mut self) {
-        // Skip shutdown unless this is the very last clone. TranscriptionManager
-        // is cloned by initiate_model_load() and the watcher thread — those
-        // clones dropping must not kill the watcher. The watcher thread holds
-        // its own clone, so engine's strong_count is always >= 2 while the
-        // watcher is alive. When it reaches 1, only this instance remains
-        // and we can safely shut down.
-        if Arc::strong_count(&self.engine) > 1 {
-            return;
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn sample_audio() -> Vec<f32> {
+        vec![-1.0, -0.5, 0.0, 0.5, 1.0]
+    }
+
+    #[tokio::test]
+    async fn remote_request_is_one_multipart_post_to_the_inference_path() {
+        let server =
+            MockInferenceServer::responding_with("200 OK", r#"{"text":"hello there"}"#).await;
+
+        let text = request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "hello there");
+        let raw = server.only_request();
+        let head = request_head(&raw);
+        assert!(
+            head.starts_with("POST /inference HTTP/1.1\r\n"),
+            "unexpected request line: {head}"
+        );
+        assert!(head
+            .to_lowercase()
+            .contains("content-type: multipart/form-data"));
+        assert!(contains(&raw, br#"name="file""#));
+        assert!(contains(&raw, br#"filename="audio.wav""#));
+        assert!(contains(&raw, b"Content-Type: audio/wav"));
+    }
+
+    #[tokio::test]
+    async fn remote_request_uploads_the_recording_verbatim() {
+        let server = MockInferenceServer::responding_with("200 OK", r#"{"text":"ok"}"#).await;
+        let audio = sample_audio();
+
+        request_remote_transcription(&server.base_url, &audio, "auto", false, TEST_TIMEOUT)
+            .await
+            .unwrap();
+
+        // The uploaded bytes must be the 16 kHz mono 16-bit WAV, not a re-encode.
+        let expected = pcm_to_wav(&audio).unwrap();
+        assert!(
+            contains(&server.only_request(), &expected),
+            "uploaded body does not contain the expected WAV bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn auto_language_is_sent_as_an_explicit_field() {
+        let server = MockInferenceServer::responding_with("200 OK", r#"{"text":"ok"}"#).await;
+
+        request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap();
+
+        let raw = server.only_request();
+        // Omitting the field does not mean "detect": whisper.cpp falls back to
+        // the server's start-up `-l` (default `en`), which would silently
+        // override the user's auto setting.
+        assert!(contains(&raw, br#"name="language""#));
+        assert!(contains(&raw, b"\r\n\r\nauto\r\n"));
+        assert!(!contains(&raw, br#"name="translate""#));
+    }
+
+    #[tokio::test]
+    async fn explicit_language_and_translation_are_sent_as_text_fields() {
+        let server = MockInferenceServer::responding_with("200 OK", r#"{"text":"ok"}"#).await;
+
+        request_remote_transcription(&server.base_url, &sample_audio(), "zh", true, TEST_TIMEOUT)
+            .await
+            .unwrap();
+
+        let raw = server.only_request();
+        assert!(contains(&raw, br#"name="language""#));
+        assert!(contains(&raw, b"\r\n\r\nzh\r\n"));
+        assert!(contains(&raw, br#"name="translate""#));
+        assert!(contains(&raw, b"\r\n\r\ntrue\r\n"));
+    }
+
+    #[tokio::test]
+    async fn non_success_status_fails_without_echoing_the_response() {
+        let server = MockInferenceServer::responding_with(
+            "500 Internal Server Error",
+            "PRIVATE TRANSCRIPTION CONTENT",
+        )
+        .await;
+
+        let error = request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, "Remote transcription request failed");
+        assert!(!error.contains("PRIVATE TRANSCRIPTION CONTENT"));
+        assert_eq!(
+            server.request_count(),
+            1,
+            "a failed request must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_response_body_fails_without_echoing_it() {
+        let server =
+            MockInferenceServer::responding_with("200 OK", "PRIVATE TRANSCRIPTION CONTENT").await;
+
+        let error = request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, "Remote transcription response was invalid");
+        assert!(!error.contains("PRIVATE TRANSCRIPTION CONTENT"));
+    }
+
+    #[tokio::test]
+    async fn response_without_a_text_field_fails() {
+        for body in [
+            r#"{"segments":[{"text":"hi"}]}"#,
+            r#"{"text":null}"#,
+            r#"{"text":42}"#,
+            "[]",
+        ] {
+            let server = MockInferenceServer::responding_with("200 OK", body).await;
+
+            let error = request_remote_transcription(
+                &server.base_url,
+                &sample_audio(),
+                "auto",
+                false,
+                TEST_TIMEOUT,
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+            assert_eq!(
+                error, "Remote transcription response was invalid",
+                "unexpected error for body {body}"
+            );
         }
+    }
 
-        // Signal the watcher thread to shutdown
-        self.shutdown_signal.store(true, Ordering::Relaxed);
+    #[tokio::test]
+    async fn blank_transcription_text_is_reported_as_empty() {
+        let server = MockInferenceServer::responding_with("200 OK", r#"{"text":"   \n "}"#).await;
 
-        // Wait for the thread to finish gracefully.
-        // Use match instead of unwrap to avoid panicking if the mutex is
-        // poisoned — a panic inside Drop calls abort().
-        let mut guard = match self.watcher_handle.lock() {
-            Ok(g) => g,
-            Err(e) => {
-                warn!("Recovered poisoned watcher_handle mutex during TranscriptionManager drop — a panic occurred earlier this session");
-                e.into_inner()
-            }
+        let error = request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            TEST_TIMEOUT,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, "Remote transcription returned empty text");
+    }
+
+    #[tokio::test]
+    async fn transport_failure_is_reported_without_leaking_the_target() {
+        // Bind then drop: the port is known but nothing is listening on it.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let error =
+            request_remote_transcription(&base_url, &sample_audio(), "auto", false, TEST_TIMEOUT)
+                .await
+                .unwrap_err()
+                .to_string();
+
+        assert_eq!(error, "Remote transcription request failed");
+        assert!(!error.contains("127.0.0.1"));
+    }
+
+    #[tokio::test]
+    async fn a_server_that_never_answers_hits_the_client_timeout() {
+        let server = MockInferenceServer::never_responding().await;
+
+        let error = request_remote_transcription(
+            &server.base_url,
+            &sample_audio(),
+            "auto",
+            false,
+            Duration::from_millis(200),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+
+        assert_eq!(error, "Remote transcription request failed");
+    }
+
+    #[tokio::test]
+    async fn an_invalid_base_url_performs_no_request() {
+        let server = MockInferenceServer::responding_with("200 OK", r#"{"text":"ok"}"#).await;
+        let rejected = format!("{}/?token=secret", server.base_url);
+
+        let error =
+            request_remote_transcription(&rejected, &sample_audio(), "auto", false, TEST_TIMEOUT)
+                .await
+                .unwrap_err()
+                .to_string();
+
+        assert_eq!(error, "Remote transcription URL is invalid");
+        assert_eq!(
+            server.request_count(),
+            0,
+            "a rejected URL must not reach the network"
+        );
+    }
+
+    #[test]
+    fn remote_evidence_reflects_the_request_handy_made() {
+        let auto = AppSettings {
+            selected_language: "auto".to_string(),
+            ..Default::default()
         };
-        if let Some(handle) = guard.take() {
-            if let Err(e) = handle.join() {
-                warn!("Failed to join idle watcher thread: {:?}", e);
-            } else {
-                debug!("Idle watcher thread joined successfully");
-            }
+        assert_eq!(
+            remote_output_language_evidence(&auto),
+            OutputLanguageEvidence::Unknown
+        );
+
+        let explicit = AppSettings {
+            selected_language: "zh-Hant".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_output_language_evidence(&explicit),
+            OutputLanguageEvidence::UserSelected("zh-Hant".to_string())
+        );
+
+        let translated = AppSettings {
+            selected_language: "zh-Hant".to_string(),
+            translate_to_english: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            remote_output_language_evidence(&translated),
+            OutputLanguageEvidence::TranslatedToEnglish
+        );
+    }
+
+    #[test]
+    fn remote_whisper_base_url_persists_without_trailing_slash() {
+        // The persisted value is fed straight back into the settings field, so
+        // it must round-trip unchanged instead of gaining a root slash.
+        assert_eq!(
+            normalized_remote_base_url("  http://127.0.0.1:8080//  ").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(
+            normalized_remote_base_url("https://stt.example.test/api/").unwrap(),
+            "https://stt.example.test/api"
+        );
+        assert!(normalized_remote_base_url("ftp://stt.example.test").is_err());
+    }
+
+    #[test]
+    fn text_detected_language_is_reported_back_to_the_caller() {
+        // Remote transcription has no local model to fall back on, so an
+        // upgraded Unknown must reach the caller instead of being discarded.
+        let settings = AppSettings {
+            selected_language: "auto".to_string(),
+            ..Default::default()
+        };
+
+        let (_, evidence) = post_process_transcription_text_with_evidence(
+            "so the weather forecast said it would probably rain throughout the whole weekend"
+                .to_string(),
+            &settings,
+            false,
+            &OutputLanguageEvidence::Unknown,
+            &[],
+        );
+
+        assert_eq!(
+            evidence,
+            OutputLanguageEvidence::TextDetected("en".to_string())
+        );
+    }
+
+    #[test]
+    fn undetectable_text_keeps_unknown_evidence() {
+        let settings = AppSettings {
+            selected_language: "auto".to_string(),
+            ..Default::default()
+        };
+
+        let (_, evidence) = post_process_transcription_text_with_evidence(
+            "ok".to_string(),
+            &settings,
+            false,
+            &OutputLanguageEvidence::Unknown,
+            &[],
+        );
+
+        assert_eq!(evidence, OutputLanguageEvidence::Unknown);
+    }
+
+    #[test]
+    fn explicit_evidence_is_passed_through_unchanged() {
+        let settings = AppSettings {
+            selected_language: "zh-Hant".to_string(),
+            ..Default::default()
+        };
+
+        let (_, evidence) = post_process_transcription_text_with_evidence(
+            "今天天氣很好".to_string(),
+            &settings,
+            false,
+            &OutputLanguageEvidence::UserSelected("zh-Hant".to_string()),
+            &[],
+        );
+
+        // The variant marker must survive: it is what drives OpenCC downstream.
+        assert_eq!(
+            evidence,
+            OutputLanguageEvidence::UserSelected("zh-Hant".to_string())
+        );
+    }
+
+    #[test]
+    fn remote_request_language_drops_the_handy_side_chinese_variant() {
+        // whisper.cpp only accepts plain ISO-639-1 codes.
+        assert_eq!(normalize_cjk_language("zh-Hant"), "zh");
+        assert_eq!(normalize_cjk_language("zh-Hans"), "zh");
+        assert_eq!(normalize_cjk_language("ja"), "ja");
+    }
+
+    #[test]
+    fn remote_whisper_url_rejects_unsafe_request_targets() {
+        for base in [
+            "ftp://stt.example.test",
+            "https://user:pass@stt.example.test",
+            "https://stt.example.test/?token=secret",
+            "https://stt.example.test/#fragment",
+            "not a URL",
+        ] {
+            assert!(
+                remote_inference_url(base).is_err(),
+                "URL should be rejected: {base}"
+            );
         }
+    }
+
+    #[test]
+    fn remote_whisper_wav_is_mono_16khz_pcm_with_expected_samples() {
+        let wav = pcm_to_wav(&[-1.0, 0.0, 1.0]).unwrap();
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1);
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(
+            &wav[44..],
+            &[
+                (-32767i16).to_le_bytes()[0],
+                (-32767i16).to_le_bytes()[1],
+                0,
+                0,
+                i16::MAX.to_le_bytes()[0],
+                i16::MAX.to_le_bytes()[1],
+            ]
+        );
     }
 }

@@ -288,6 +288,13 @@ pub enum TranscribeAcceleratorSetting {
     Cpu,
     Gpu,
 }
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum TranscriptionSource {
+    #[default]
+    Local,
+    Remote,
+}
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Type, Default)]
 #[serde(rename_all = "snake_case")]
@@ -395,6 +402,11 @@ pub struct AppSettings {
     pub selected_output_device: Option<String>,
     #[serde(default = "default_translate_to_english")]
     pub translate_to_english: bool,
+    #[serde(default)]
+    pub transcription_source: TranscriptionSource,
+    #[serde(default = "default_remote_base_url")]
+    pub remote_base_url: String,
+
     #[serde(default = "default_selected_language")]
     pub selected_language: String,
     #[serde(default = "default_overlay_position")]
@@ -496,6 +508,10 @@ pub struct AppSettings {
 
 fn default_model() -> String {
     "".to_string()
+}
+
+fn default_remote_base_url() -> String {
+    "http://127.0.0.1:8080".to_string()
 }
 
 const CURRENT_SETTINGS_SCHEMA_VERSION: u32 = 2;
@@ -905,6 +921,8 @@ pub fn get_default_settings() -> AppSettings {
         clamshell_microphone: None,
         selected_output_device: None,
         translate_to_english: false,
+        transcription_source: TranscriptionSource::default(),
+        remote_base_url: default_remote_base_url(),
         selected_language: "auto".to_string(),
         overlay_position: default_overlay_position(),
         debug_mode: false,
