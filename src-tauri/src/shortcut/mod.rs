@@ -651,8 +651,20 @@ pub fn change_remote_base_url_setting(app: AppHandle, url: String) -> Result<(),
     let normalized = crate::managers::transcription::normalized_remote_base_url(&url)
         .map_err(|e| e.to_string())?;
     let mut settings = settings::get_settings(&app);
-    settings.remote_base_url = normalized;
+    settings.remote_base_url = normalized.clone();
     settings::write_settings(&app, settings);
+
+    // What is stored is the normalized form, not what the user typed. Without
+    // this the field keeps showing the raw string until some other setting
+    // triggers a refresh, and the displayed value is not the stored one.
+    let _ = app.emit(
+        "settings-changed",
+        serde_json::json!({
+            "setting": "remote_base_url",
+            "value": normalized
+        }),
+    );
+
     Ok(())
 }
 
