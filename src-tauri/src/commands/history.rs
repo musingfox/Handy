@@ -81,7 +81,8 @@ pub async fn retry_history_entry_transcription(
         return Err("Recording has no audio samples".to_string());
     }
 
-    let (transcription, output_language) = if transcription_manager.transcription_source()
+    let (transcription, output_language) = if crate::settings::get_settings(&app)
+        .transcription_source
         == crate::settings::TranscriptionSource::Remote
     {
         let result = transcription_manager

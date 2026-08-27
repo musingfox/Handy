@@ -256,10 +256,26 @@ pub struct TranscriptionManager {
     is_loading: Arc<Mutex<bool>>,
     loading_condvar: Arc<Condvar>,
     reload_model_on_next_use: Arc<AtomicBool>,
+    /// Routes real-time audio frames to the active streaming worker; see
+    /// [`StreamRouter`]. Shared with the audio recorder so per-frame feeds skip
+    /// Tauri state and the manager lock.
     router: Arc<StreamRouter>,
+    /// True only while a transcribe-cpp `Stream` is actually in flight (set by
+    /// the worker once `stream()` succeeds). Used for overlay/UI decisions.
     stream_active: Arc<AtomicBool>,
+    /// Streaming uses four independent flags: router open = frames should route,
+    /// worker active = no second worker may start, engine lease = engine is out
+    /// of the mutex, stream active = UI should show a live session.
+    ///
+    /// Monotonic id source for stream workers; zero means "no worker".
     next_stream_worker_id: Arc<AtomicU64>,
+    /// Nonzero while a stream worker exists, even if it has not leased the engine
+    /// yet. This prevents a second worker from starting after finalize/cancel
+    /// closes the router but before the first worker has fully exited.
     active_stream_worker: Arc<AtomicU64>,
+    /// Nonzero while the streaming worker has taken the engine out of `engine`.
+    /// `is_model_loaded()` consults this so the model still reports "loaded"
+    /// while the worker holds it.
     active_engine_lease: Arc<AtomicU64>,
     /// Source captured when recording starts; settings changes cannot alter the
     /// dispatch mode or leak audio into a different pipeline.
@@ -1167,25 +1183,13 @@ impl TranscriptionManager {
             });
         }
         let settings = get_settings(&self.app_handle);
-        // whisper.cpp only knows plain ISO-639-1 codes; the zh-Hans/zh-Hant
-        // intent is a Handy-side variant marker that drives OpenCC later, so the
-        // wire value is normalized the same way the local path normalizes it
-        // before reaching an engine (see `normalize_cjk_language` call sites).
-        // `auto` is sent explicitly rather than omitted: a field-less request
-        // inherits whatever `-l` the server was started with (whisper.cpp
-        // defaults it to `en`), so omitting it hands the language choice to the
-        // remote operator instead of honouring the user's setting.
-        let language = if settings.selected_language == "auto" {
-            "auto"
-        } else {
-            normalize_cjk_language(&settings.selected_language)
-        };
+        let (language, translate) = remote_wire_params(&settings);
         let text = request_remote_transcription(
             &settings.remote_base_url,
             &audio,
             language,
-            settings.translate_to_english,
-            REMOTE_REQUEST_TIMEOUT,
+            translate,
+            None,
         )
         .await?;
 
@@ -1201,15 +1205,21 @@ impl TranscriptionManager {
         })
     }
 
-    pub fn transcription_source(&self) -> TranscriptionSource {
-        get_settings(&self.app_handle).transcription_source
-    }
     pub fn begin_recording_source(&self, source: TranscriptionSource) {
-        *self.recording_source.lock().unwrap() = source;
+        // Tolerate poisoning like this file's `Drop` does: the critical section
+        // only copies an enum, so an earlier panic elsewhere must not turn a
+        // recording into a panic here.
+        *self
+            .recording_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = source;
     }
 
     pub fn recording_source(&self) -> TranscriptionSource {
-        *self.recording_source.lock().unwrap()
+        *self
+            .recording_source
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn transcribe(&self, audio: Vec<f32>) -> Result<String> {
@@ -1685,9 +1695,46 @@ fn real_time_factor(audio_secs: f64, compute_secs: f64) -> f64 {
         0.0
     }
 }
-/// A remote batch request covers one whole recording, so the ceiling is sized
-/// for a long utterance on a busy server rather than for interactive latency.
-const REMOTE_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Reaching the server at all is fast or not happening; inference is not.
+const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// A whisper.cpp response body is `{"text": ...}` — kilobytes. Anything past
+/// this is a broken or hostile server, and the body is read into memory.
+const REMOTE_MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+
+/// reqwest's request timeout covers connect, upload AND inference, so a flat
+/// ceiling silently caps how long a recording may be: whisper.cpp on CPU runs
+/// at roughly real time, so a 3-minute dictation needs ~3 minutes of server
+/// time. A fixed 30 s would fail every long recording — and fail its retry the
+/// same way, permanently. Scale with the audio instead, with a floor for short
+/// utterances on a cold or busy server.
+fn remote_request_timeout(samples: usize) -> Duration {
+    let audio_secs = samples as f64 / 16_000.0;
+    Duration::from_secs_f64((audio_secs * 10.0).max(60.0))
+}
+
+/// The wire values one recording is sent with.
+///
+/// Free-standing (takes `&AppSettings`, not an `AppHandle`) so the settings →
+/// wire mapping is testable; `transcribe_remote` itself is not.
+///
+/// whisper.cpp only knows plain ISO-639-1 codes; the zh-Hans/zh-Hant intent is a
+/// Handy-side variant marker that drives OpenCC later, so the wire value is
+/// normalized the same way the local path normalizes it before reaching an
+/// engine (see `normalize_cjk_language` call sites).
+///
+/// `auto` is sent explicitly rather than omitted: a field-less request inherits
+/// whatever `-l` the server was started with (whisper.cpp defaults it to `en`),
+/// so omitting it hands the language choice to the remote operator instead of
+/// honouring the user's setting.
+fn remote_wire_params(settings: &AppSettings) -> (&str, bool) {
+    let language = if settings.selected_language == "auto" {
+        "auto"
+    } else {
+        normalize_cjk_language(&settings.selected_language)
+    };
+    (language, settings.translate_to_english)
+}
 
 /// The language a remote transcription ran in, as far as the client can know.
 ///
@@ -1720,10 +1767,14 @@ async fn request_remote_transcription(
     audio: &[f32],
     language: &str,
     translate_to_english: bool,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<String> {
     let url = remote_inference_url(base_url)?;
-    let wav = pcm_to_wav(audio)?;
+    let timeout = timeout.unwrap_or_else(|| remote_request_timeout(audio.len()));
+    // A long recording is megabytes of samples and a per-sample loop; the async
+    // worker must not carry that (the local path already offloads its WAV save).
+    let audio = audio.to_vec();
+    let wav = tokio::task::spawn_blocking(move || pcm_to_wav(&audio)).await??;
     let form = reqwest::multipart::Form::new().part(
         "file",
         reqwest::multipart::Part::bytes(wav)
@@ -1736,13 +1787,27 @@ async fn request_remote_transcription(
     }
 
     let response = reqwest::Client::builder()
-        .timeout(timeout)
+        .connect_timeout(REMOTE_CONNECT_TIMEOUT)
+        // The payload is the user's speech: a redirect would hand it to a host
+        // they never entered.
+        .redirect(reqwest::redirect::Policy::none())
         .build()?
         .post(url)
+        .timeout(timeout)
         .multipart(form)
         .send()
         .await
-        .map_err(|_| anyhow::anyhow!("Remote transcription request failed"))?;
+        // Fixed strings, but distinct ones — "the server is slow" and "there is
+        // no server there" need different fixes from the user.
+        .map_err(|e| {
+            if e.is_timeout() {
+                anyhow::anyhow!("Remote transcription timed out")
+            } else if e.is_connect() {
+                anyhow::anyhow!("Remote transcription server is unreachable")
+            } else {
+                anyhow::anyhow!("Remote transcription request failed")
+            }
+        })?;
     if !response.status().is_success() {
         return Err(anyhow::anyhow!("Remote transcription request failed"));
     }
@@ -1751,9 +1816,21 @@ async fn request_remote_transcription(
     struct WhisperResponse {
         text: String,
     }
-    let body: WhisperResponse = response
-        .json()
+    // Read in chunks rather than `.json()`: an unbounded body is the one thing a
+    // server can make arbitrarily expensive after the status line looks fine.
+    let mut raw: Vec<u8> = Vec::new();
+    let mut response = response;
+    while let Some(chunk) = response
+        .chunk()
         .await
+        .map_err(|_| anyhow::anyhow!("Remote transcription response was invalid"))?
+    {
+        if raw.len() + chunk.len() > REMOTE_MAX_RESPONSE_BYTES {
+            return Err(anyhow::anyhow!("Remote transcription response was invalid"));
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let body: WhisperResponse = serde_json::from_slice(&raw)
         .map_err(|_| anyhow::anyhow!("Remote transcription response was invalid"))?;
     if body.text.trim().is_empty() {
         return Err(anyhow::anyhow!("Remote transcription returned empty text"));
@@ -1766,13 +1843,19 @@ async fn request_remote_transcription(
 /// settings field: `reqwest::Url::to_string` would re-add a root slash, so the
 /// trimmed base is kept rather than a re-serialized `Url`.
 pub(crate) fn normalized_remote_base_url(base: &str) -> Result<String> {
-    let trimmed = base.trim().trim_end_matches('/');
+    let trimmed = trimmed_base_url(base);
     remote_inference_url(trimmed)?;
     Ok(trimmed.to_string())
 }
 
+/// The one place the trimming rule lives; both the persisted value and the
+/// request target are derived from it.
+fn trimmed_base_url(base: &str) -> &str {
+    base.trim().trim_end_matches('/')
+}
+
 pub(crate) fn remote_inference_url(base: &str) -> Result<reqwest::Url> {
-    let parsed = reqwest::Url::parse(base.trim().trim_end_matches('/'))
+    let parsed = reqwest::Url::parse(trimmed_base_url(base))
         .map_err(|_| anyhow::anyhow!("Remote transcription URL is invalid"))?;
     if !matches!(parsed.scheme(), "http" | "https")
         || parsed.username() != ""
@@ -1789,34 +1872,27 @@ pub(crate) fn remote_inference_url(base: &str) -> Result<reqwest::Url> {
 }
 
 fn pcm_to_wav(samples: &[f32]) -> Result<Vec<u8>> {
-    // Keep this conversion self-contained: hound 3.5 can finalize a writer
-    // but intentionally does not expose its inner writer afterward.
-    let data_len = samples
-        .len()
-        .checked_mul(2)
-        .ok_or_else(|| anyhow::anyhow!("WAV recording is too large"))?;
-    let riff_len = 36usize
-        .checked_add(data_len)
-        .ok_or_else(|| anyhow::anyhow!("WAV recording is too large"))?;
-    let mut wav = Vec::with_capacity(44 + data_len);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&(riff_len as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&16_000u32.to_le_bytes());
-    wav.extend_from_slice(&32_000u32.to_le_bytes()); // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(data_len as u32).to_le_bytes());
-    for &sample in samples {
-        let sample = sample.clamp(-1.0, 1.0);
-        let pcm = (sample * i16::MAX as f32).round() as i16;
-        wav.extend_from_slice(&pcm.to_le_bytes());
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    // The cursor outlives the writer so the buffer is recoverable after
+    // `finalize()` patches the RIFF/data lengths.
+    let mut cursor = std::io::Cursor::new(Vec::with_capacity(44 + samples.len() * 2));
+    {
+        let mut writer = hound::WavWriter::new(&mut cursor, spec)?;
+        for &sample in samples {
+            // Clamp before scaling: the local path's bare `as i16` wraps on an
+            // out-of-range sample, and rounding beats truncation on the quiet
+            // ones.
+            let pcm = (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16;
+            writer.write_sample(pcm)?;
+        }
+        writer.finalize()?;
     }
-    Ok(wav)
+    Ok(cursor.into_inner())
 }
 
 fn normalize_cjk_language(language: &str) -> &str {
@@ -2838,7 +2914,7 @@ mod tests {
         );
     }
 
-    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+    const TEST_TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
     fn sample_audio() -> Vec<f32> {
         vec![-1.0, -0.5, 0.0, 0.5, 1.0]
@@ -3036,7 +3112,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
 
-        assert_eq!(error, "Remote transcription request failed");
+        assert_eq!(error, "Remote transcription server is unreachable");
         assert!(!error.contains("127.0.0.1"));
     }
 
@@ -3049,13 +3125,16 @@ mod tests {
             &sample_audio(),
             "auto",
             false,
-            Duration::from_millis(200),
+            Some(Duration::from_millis(200)),
         )
         .await
         .unwrap_err()
         .to_string();
 
-        assert_eq!(error, "Remote transcription request failed");
+        // Distinct from the unreachable-server string: a slow server and a
+        // missing one call for different fixes, and neither may name the host.
+        assert_eq!(error, "Remote transcription timed out");
+        assert!(!error.contains("127.0.0.1"));
     }
 
     #[tokio::test]
@@ -3187,12 +3266,29 @@ mod tests {
         );
     }
 
+    /// Covers the seam `transcribe_remote` itself cannot test (it needs an
+    /// `AppHandle`): that the settings a user holds become the values that go on
+    /// the wire — normalization applied, `auto` sent rather than omitted, and
+    /// `translate` carried through.
     #[test]
-    fn remote_request_language_drops_the_handy_side_chinese_variant() {
+    fn remote_wire_params_normalize_the_language_and_carry_translate() {
+        let params = |language: &str, translate: bool| {
+            let settings = AppSettings {
+                selected_language: language.to_string(),
+                translate_to_english: translate,
+                ..Default::default()
+            };
+            let (wire_language, wire_translate) = remote_wire_params(&settings);
+            (wire_language.to_string(), wire_translate)
+        };
+
         // whisper.cpp only accepts plain ISO-639-1 codes.
-        assert_eq!(normalize_cjk_language("zh-Hant"), "zh");
-        assert_eq!(normalize_cjk_language("zh-Hans"), "zh");
-        assert_eq!(normalize_cjk_language("ja"), "ja");
+        assert_eq!(params("zh-Hant", false), ("zh".to_string(), false));
+        assert_eq!(params("zh-Hans", false), ("zh".to_string(), false));
+        assert_eq!(params("ja", false), ("ja".to_string(), false));
+        // Omitting the field would let the server's own `-l` (default `en`) win.
+        assert_eq!(params("auto", false), ("auto".to_string(), false));
+        assert_eq!(params("fr", true), ("fr".to_string(), true));
     }
 
     #[test]
@@ -3211,24 +3307,29 @@ mod tests {
         }
     }
 
+    /// The ceiling has to grow with the recording, or long dictations fail on a
+    /// CPU server that runs at roughly real time — and their retries fail too.
     #[test]
-    fn remote_whisper_wav_is_mono_16khz_pcm_with_expected_samples() {
-        let wav = pcm_to_wav(&[-1.0, 0.0, 1.0]).unwrap();
-        assert_eq!(&wav[0..4], b"RIFF");
-        assert_eq!(&wav[8..12], b"WAVE");
-        assert_eq!(&wav[12..16], b"fmt ");
-        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1);
-        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
-        assert_eq!(
-            &wav[44..],
-            &[
-                (-32767i16).to_le_bytes()[0],
-                (-32767i16).to_le_bytes()[1],
-                0,
-                0,
-                i16::MAX.to_le_bytes()[0],
-                i16::MAX.to_le_bytes()[1],
-            ]
-        );
+    fn remote_request_timeout_scales_with_the_recording() {
+        let secs = |n: f64| (n * 16_000.0) as usize;
+        assert_eq!(remote_request_timeout(secs(0.0)), Duration::from_secs(60));
+        assert_eq!(remote_request_timeout(secs(3.0)), Duration::from_secs(60));
+        // 3 minutes of audio must outlast 3 minutes of inference.
+        assert!(remote_request_timeout(secs(180.0)) > Duration::from_secs(180));
+    }
+
+    /// The spec is hound's job; the clamp and the rounding are Handy's, and an
+    /// out-of-range sample is what a hot mic actually produces.
+    #[test]
+    fn remote_whisper_wav_encodes_samples_clamped_and_rounded() {
+        let wav = pcm_to_wav(&[-2.0, -1.0, 0.0, 1.0, 2.0]).unwrap();
+        let mut reader = hound::WavReader::new(std::io::Cursor::new(wav)).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.channels, 1);
+        assert_eq!(spec.sample_rate, 16_000);
+        assert_eq!(spec.bits_per_sample, 16);
+        assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+        let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(samples, vec![-32767, -32767, 0, 32767, 32767]);
     }
 }
