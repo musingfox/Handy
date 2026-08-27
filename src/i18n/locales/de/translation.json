@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "Füllwörter entfernen",
         "description": "Entfernt häufige Verzögerungslaute aus Transkriptionen. Deaktivieren Sie diese Option, um sie beizubehalten."
+      },
+      "source": {
+        "label": "Transcription source",
+        "local": "Local",
+        "remote": "Remote whisper.cpp",
+        "remoteUrl": "Remote URL"
       }
     },
     "postProcessing": {

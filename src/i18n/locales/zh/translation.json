@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "移除语气词",
         "description": "从转录中移除常见的语气词。关闭此选项即可保留这些词。"
+      },
+      "source": {
+        "label": "转录来源",
+        "local": "本地",
+        "remote": "远程 whisper.cpp",
+        "remoteUrl": "远程基础地址"
       }
     },
     "postProcessing": {

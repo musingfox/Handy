@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "Supprimer les mots de remplissage",
         "description": "Supprime les hésitations courantes des transcriptions. Désactivez cette option pour les conserver."
+      },
+      "source": {
+        "label": "Transcription source",
+        "local": "Local",
+        "remote": "Remote whisper.cpp",
+        "remoteUrl": "Remote URL"
       }
     },
     "postProcessing": {

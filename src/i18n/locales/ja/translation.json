@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "フィラー語を削除",
         "description": "文字起こしから一般的なフィラー語を削除します。残すにはオフにしてください。"
+      },
+      "source": {
+        "label": "文字起こしのソース",
+        "local": "ローカル",
+        "remote": "リモート whisper.cpp",
+        "remoteUrl": "リモートのベース URL"
       }
     },
     "postProcessing": {

@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "Opvulwoorden verwijderen",
         "description": "Verwijdert veelvoorkomende aarzelwoorden uit transcripties. Schakel dit uit om ze te behouden."
+      },
+      "source": {
+        "label": "Transcription source",
+        "local": "Local",
+        "remote": "Remote whisper.cpp",
+        "remoteUrl": "Remote URL"
       }
     },
     "postProcessing": {

@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "הסרת מילות מילוי",
         "description": "מסיר מילות היסוס נפוצות מתמלולים. השבת כדי להשאיר אותן."
+      },
+      "source": {
+        "label": "Transcription source",
+        "local": "Local",
+        "remote": "Remote whisper.cpp",
+        "remoteUrl": "Remote URL"
       }
     },
     "postProcessing": {

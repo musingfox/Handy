@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "Remover palavras de preenchimento",
         "description": "Remove hesitações comuns das transcrições. Desative para mantê-las."
+      },
+      "source": {
+        "label": "Transcription source",
+        "local": "Local",
+        "remote": "Remote whisper.cpp",
+        "remoteUrl": "Remote URL"
       }
     },
     "postProcessing": {

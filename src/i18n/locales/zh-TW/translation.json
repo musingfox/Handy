@@ -388,6 +388,12 @@
       "fillerWordRemoval": {
         "title": "移除語助詞",
         "description": "從轉錄中移除常見的語助詞。關閉此選項即可保留這些詞。"
+      },
+      "source": {
+        "label": "轉錄來源",
+        "local": "本機",
+        "remote": "遠端 whisper.cpp",
+        "remoteUrl": "遠端基礎網址"
       }
     },
     "postProcessing": {

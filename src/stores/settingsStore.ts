@@ -6,6 +6,7 @@ import type {
   AudioDevice,
   TranscribeAcceleratorSetting,
   OrtAcceleratorSetting,
+  TranscriptionSource,
   VadBackend,
 } from "@/bindings";
 import { commands } from "@/bindings";
@@ -125,6 +126,17 @@ const settingUpdaters: {
     commands.changeTranslateToEnglishSetting(value as boolean),
   selected_language: (value) =>
     commands.changeSelectedLanguageSetting(value as string),
+  transcription_source: (value) =>
+    commands.changeTranscriptionSourceSetting(value as TranscriptionSource),
+  remote_base_url: async (value) => {
+    const result = await commands.changeRemoteBaseUrlSetting(value as string);
+    if (result.status === "error") {
+      // The backend rejects anything it cannot POST to. Throwing rolls the
+      // optimistic value back so the field never shows an unsaved URL.
+      toast.error(result.error);
+      throw new Error(result.error);
+    }
+  },
   overlay_position: (value) =>
     commands.changeOverlayPositionSetting(value as string),
   debug_mode: (value) => commands.changeDebugModeSetting(value as boolean),
