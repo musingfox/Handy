@@ -484,21 +484,21 @@ impl ShortcutAction for TranscribeAction {
         let tm = app.state::<Arc<TranscriptionManager>>();
         let rm = app.state::<Arc<AudioRecordingManager>>();
         tm.begin_recording_source(source);
-        // Remote mode is a single batch request after recording; never load a
-        // local model or open the streaming router while arming the recorder.
+        // Remote mode still records, so the recorder and its VAD session must be
+        // built off the hotkey path exactly as they are locally — `preload_vad`
+        // constructs those, not an ASR model.
+        let rm_clone = Arc::clone(&rm);
+        std::thread::spawn(move || {
+            if let Err(e) = rm_clone.preload_vad() {
+                debug!("VAD pre-load failed: {}", e);
+            }
+        });
+        // Only the ASR engine is local-only: remote mode is a single batch
+        // request after recording and never opens the streaming router.
         if source == crate::settings::TranscriptionSource::Local {
             let kickoff_started = Instant::now();
             tm.initiate_model_load();
-            let rm_clone = Arc::clone(&rm);
-            std::thread::spawn(move || {
-                if let Err(e) = rm_clone.preload_vad() {
-                    debug!("VAD pre-load failed: {}", e);
-                }
-            });
-            debug!(
-                "local model/VAD load kickoff: {:?}",
-                kickoff_started.elapsed()
-            );
+            debug!("local model load kickoff: {:?}", kickoff_started.elapsed());
         } else {
             debug!("Remote source selected; skipping local model load and streaming");
         }
@@ -735,9 +735,21 @@ impl ShortcutAction for TranscribeAction {
                     let transcription_time = Instant::now();
                     let transcription_result =
                         if source == crate::settings::TranscriptionSource::Remote {
-                            tm.transcribe_remote(samples)
-                                .await
-                                .map(|result| (result.text, Some(result.output_language)))
+                            // A remote request can outlast the user's patience by
+                            // minutes, so cancel must not wait for it. Dropping the
+                            // future aborts the connection; the audio has already
+                            // left the machine either way. The error falls through
+                            // to the cancellation check below.
+                            match complete_unless_cancelled(tm.transcribe_remote(samples), || {
+                                rm.was_cancelled_since(cancel_generation)
+                            })
+                            .await
+                            {
+                                Some(result) => {
+                                    result.map(|result| (result.text, Some(result.output_language)))
+                                }
+                                None => Err(anyhow::anyhow!("Remote transcription cancelled")),
+                            }
                         } else {
                             match tm.finalize_stream() {
                                 Ok(Some(text)) if !text.trim().is_empty() => Ok((text, None)),
